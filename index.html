@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>손가락 하프</title>
+<link href="https://fonts.googleapis.com/css2?family=Black+Han+Sans&family=IBM+Plex+Sans+KR:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#07080f;--ink:#f4f1ff;--dim:#a9a3c9;--acc:#ff4a8a}
+*{box-sizing:border-box;margin:0}
+[hidden]{display:none!important}
+html,body{height:100%;background:var(--bg);color:var(--ink);font:16px/1.5 "IBM Plex Sans KR",system-ui,sans-serif;overflow:hidden;overscroll-behavior:none}
+#stage{position:fixed;inset:0;touch-action:none}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);opacity:.75;filter:saturate(.8) brightness(.9);transition:opacity .3s}
+video.off{opacity:0}
+canvas{position:absolute;inset:0;width:100%;height:100%}
+.bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;padding:12px 12px calc(12px + env(safe-area-inset-bottom))}
+.bar button{min-height:48px;padding:0 18px;border:0;border-radius:24px;background:rgba(255,255,255,.14);color:var(--ink);font:600 15px "IBM Plex Sans KR",sans-serif;backdrop-filter:blur(8px)}
+.bar button.on{background:var(--acc)}
+#intro{position:fixed;inset:0;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at 50% 30%,#2a1240,var(--bg) 70%);text-align:center}
+#intro h1{font:400 clamp(40px,11vw,64px)/1.05 "Black Han Sans",sans-serif}
+#intro p{color:var(--dim);max-width:26em;margin:14px auto 0}
+#intro ol{text-align:left;max-width:22em;margin:20px auto 0;color:var(--ink);padding-left:1.3em}
+#intro li{margin:6px 0}
+#startBtn{margin-top:28px;min-height:60px;padding:0 36px;border:0;border-radius:30px;background:var(--acc);color:#fff;font:400 24px "Black Han Sans",sans-serif}
+#msg{position:fixed;top:calc(14px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);padding:8px 16px;border-radius:20px;background:rgba(0,0,0,.6);font-size:14px;max-width:92vw;text-align:center;pointer-events:none}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="cam" playsinline muted autoplay></video>
+  <canvas id="cv"></canvas>
+</div>
+<div id="msg">시작을 눌러 주세요</div>
+<div class="bar">
+  <button id="undo" type="button">되돌리기</button>
+  <button id="clear" type="button">모두 지우기</button>
+  <button id="snap" type="button" class="on">음계 맞추기</button>
+  <button id="flip" type="button">카메라 전환</button>
+  <button id="me" type="button" class="on">내 모습</button>
+</div>
+<div id="intro">
+  <div>
+    <h1>손가락 하프</h1>
+    <p>카메라가 손을 보고, 허공에 실을 만들어요. 실을 튕기면 소리가 나요.</p>
+    <ol>
+      <li><b>실 만들기:</b> 엄지와 검지를 꼬집고 쭉 잡아당겼다가 놓기. 두 손으로 꼬집어서 벌려도 돼요.</li>
+      <li><b>튕기기:</b> 검지 끝으로 실을 휙 긋기. 화면을 손가락으로 그어도 돼요.</li>
+      <li><b>긴 실은 낮은 소리</b>, 짧은 실은 높은 소리.</li>
+    </ol>
+    <button id="startBtn" type="button">시작</button>
+  </div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const cv = $('cv'), g = cv.getContext('2d'), video = $('cam');
+let W = 0, H = 0, DPR = 1;
+function resize(){ DPR = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight; cv.width = W*DPR; cv.height = H*DPR; g.setTransform(DPR,0,0,DPR,0,0); }
+addEventListener('resize', resize); resize();
+const say = t => { $('msg').textContent = t; $('msg').hidden = !t; };
+
+// ---------- sound (Karplus-Strong plucked string) ----------
+let ac = null; const cache = new Map();
+function pluckBuffer(f){
+  const key = Math.round(f*10); if (cache.has(key)) return cache.get(key);
+  const sr = ac.sampleRate, N = Math.max(2, Math.round(sr/f)), len = Math.round(sr*3);
+  const buf = ac.createBuffer(1, len, sr), d = buf.getChannelData(0);
+  for (let i = 0; i < N; i++) d[i] = Math.random()*2 - 1;
+  const k = f < 200 ? 0.998 : 0.996;
+  for (let i = N; i < len; i++) d[i] = k * 0.5 * (d[i-N] + d[i-N+1]);
+  cache.set(key, buf); return buf;
+}
+function play(f, x, vel){
+  if (!ac) return;
+  const src = ac.createBufferSource(); src.buffer = pluckBuffer(f);
+  const gain = ac.createGain(); gain.gain.value = 0.25 + 0.35*vel;
+  let node = src.connect(gain);
+  if (ac.createStereoPanner){ const p = ac.createStereoPanner(); p.pan.value = (x/W)*1.6 - 0.8; node = node.connect(p); }
+  node.connect(ac.destination); src.start();
+}
+
+// ---------- pitch: longer string = lower note ----------
+const NAMES = ['도','도#','레','레#','미','파','파#','솔','솔#','라','라#','시'];
+const PENTA = [0,2,4,7,9];
+let snap = true;
+function pitchOf(len){
+  const diag = Math.hypot(W, H);
+  let midi = 45 + 48 * (1 - Math.min(1, len/(diag*0.85)));   // ~A2 (long) .. ~A6 (short)
+  if (snap){
+    let m = Math.round(midi), best = m, bd = 99;
+    for (let c = m-3; c <= m+3; c++){ if (PENTA.includes(((c%12)+12)%12) && Math.abs(c-midi) < bd){ bd = Math.abs(c-midi); best = c; } }
+    midi = best;
+  }
+  const f = 440 * 2 ** ((midi - 69)/12);
+  const r = Math.round(midi);
+  return { f, name: NAMES[((r%12)+12)%12] + (Math.floor(r/12) - 1) };
+}
+
+// ---------- strings ----------
+const strings = [];
+const MAX = 14;
+function addString(a, b){
+  const len = Math.hypot(b.x-a.x, b.y-a.y);
+  if (len < 40) return;
+  const p = pitchOf(len);
+  strings.push({ a:{...a}, b:{...b}, len, f:p.f, name:p.name, hue:(200 + len*0.5) % 360, amp:0, ph:0, last:0 });
+  if (strings.length > MAX) strings.shift();
+  pluck(strings[strings.length-1], 0.6, 0.5);
+}
+// ---------- effects ----------
+const sparks = [], rings = [], labels = [];
+function pluck(s, vel, u){
+  const now = performance.now(); if (now - s.last < 120) return;
+  s.last = now; s.amp = 10 + 16*vel; s.ph = 0; s.hit = Math.min(0.9, Math.max(0.1, u)); s.flash = 1;
+  play(s.f, (s.a.x+s.b.x)/2, vel);
+  const x = s.a.x + (s.b.x-s.a.x)*u, y = s.a.y + (s.b.y-s.a.y)*u;
+  const n = 10 + Math.round(16*vel);
+  for (let i = 0; i < n; i++){
+    const ang = Math.random()*Math.PI*2, sp = 1.5 + Math.random()*5*vel + 1;
+    sparks.push({ x, y, vx: Math.cos(ang)*sp, vy: Math.sin(ang)*sp - 1, life: 1, hue: s.hue, r: 1.5 + Math.random()*2.5 });
+  }
+  rings.push({ x, y, r: 6, life: 1, hue: s.hue });
+  labels.push({ x, y: y - 18, text: s.name, life: 1, hue: s.hue });
+  if (sparks.length > 400) sparks.splice(0, sparks.length - 400);
+}
+const cross = (o, a, b) => (a.x-o.x)*(b.y-o.y) - (a.y-o.y)*(b.x-o.x);
+// returns position along q1->q2 (0..1) where p1->p2 crosses it, or -1
+function hits(p1, p2, q1, q2){
+  const d1 = cross(q1,q2,p1), d2 = cross(q1,q2,p2), d3 = cross(p1,p2,q1), d4 = cross(p1,p2,q2);
+  if (((d1>0) !== (d2>0)) && ((d3>0) !== (d4>0))) return d3 / (d3 - d4);
+  return -1;
+}
+function sweep(p, q){
+  const speed = Math.min(1, Math.hypot(q.x-p.x, q.y-p.y) / 60);
+  for (const s of strings){ const u = hits(p, q, s.a, s.b); if (u >= 0) pluck(s, 0.3 + 0.7*speed, u); }
+}
+
+// ---------- hand tracking ----------
+let hl = null, facing = 'user', stream = null, lastVT = -1;
+const hands = [];   // per-hand state: {pinch, start, tipPrev}
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+async function loadModel(){
+  say('손 인식 불러오는 중…');
+  let vision;
+  try { vision = await import(MP + '/vision_bundle.mjs'); }
+  catch (e) { vision = await import(MP + '/+esm'); }
+  const files = await vision.FilesetResolver.forVisionTasks(MP + '/wasm');
+  const opts = d => ({
+    baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: d },
+    runningMode: 'VIDEO', numHands: 2
+  });
+  try { hl = await vision.HandLandmarker.createFromOptions(files, opts('GPU')); }
+  catch (e) { hl = await vision.HandLandmarker.createFromOptions(files, opts('CPU')); }
+}
+async function startCam(){
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 960 }, height: { ideal: 720 } }, audio: false });
+  video.srcObject = stream; await video.play();
+  video.style.transform = facing === 'user' ? 'scaleX(-1)' : 'none';
+}
+// landmark (0..1 of video) -> screen px, matching object-fit:cover (+mirror for front cam)
+function toScreen(lm){
+  const vw = video.videoWidth || 1, vh = video.videoHeight || 1, s = Math.max(W/vw, H/vh);
+  let x = (lm.x*vw - vw/2) * s; if (facing === 'user') x = -x;
+  return { x: W/2 + x, y: H/2 + (lm.y*vh - vh/2) * s };
+}
+let liveLine = null, tips = [];
+function track(){
+  if (!hl || video.readyState < 2 || video.currentTime === lastVT) return;
+  lastVT = video.currentTime;
+  const res = hl.detectForVideo(video, performance.now());
+  const L = res.landmarks || [];
+  tips = []; liveLine = null;
+  handPts = L.map(lm => lm.map(toScreen));
+  const pinches = [];
+  L.forEach((lm, i) => {
+    const st = hands[i] || (hands[i] = { pinch:false, start:null, tipPrev:null });
+    const th = toScreen(lm[4]), ix = toScreen(lm[8]), w = toScreen(lm[0]), mid = toScreen(lm[9]);
+    const size = Math.hypot(mid.x-w.x, mid.y-w.y);
+    const d = Math.hypot(th.x-ix.x, th.y-ix.y);
+    const on = st.pinch ? d < size*0.55 : d < size*0.35;   // hysteresis
+    const pt = { x:(th.x+ix.x)/2, y:(th.y+ix.y)/2 };
+    if (on && !st.pinch) st.start = pt;
+    if (!on && st.pinch && st.end && !st.usedTwo) addString(st.start, st.end);
+    if (!on) st.usedTwo = false;
+    st.pinch = on; st.end = pt;
+    if (on) pinches.push(st);
+    else { if (st.tipPrev) sweep(st.tipPrev, ix); }
+    st.tipPrev = on ? null : ix;
+    tips.push({ p: on ? pt : ix, on });
+  });
+  hands.length = L.length;
+  // two-hand stretch
+  if (pinches.length === 2){
+    const [a, b] = pinches;
+    a.usedTwo = b.usedTwo = true;
+    liveLine = { a: a.end, b: b.end, two: true };
+    twoPending = { a: { ...a.end }, b: { ...b.end } };
+  } else {
+    if (twoPending){ addString(twoPending.a, twoPending.b); twoPending = null; }
+    if (pinches.length === 1) liveLine = { a: pinches[0].start, b: pinches[0].end };
+  }
+}
+let twoPending = null, handPts = [];
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const TIPS = [4,8,12,16,20];
+
+// ---------- touch fallback: drag to pluck ----------
+const ptrs = new Map();
+$('stage').addEventListener('pointerdown', e => { unlockAudio(); ptrs.set(e.pointerId, { x:e.clientX, y:e.clientY }); });
+$('stage').addEventListener('pointermove', e => { const p = ptrs.get(e.pointerId); if (!p) return; const q = { x:e.clientX, y:e.clientY }; sweep(p, q); ptrs.set(e.pointerId, q); });
+for (const t of ['pointerup','pointercancel']) $('stage').addEventListener(t, e => ptrs.delete(e.pointerId));
+
+// ---------- drawing ----------
+function draw(t){
+  track();
+  g.clearRect(0, 0, W, H);
+  g.lineCap = 'round'; g.lineJoin = 'round';
+
+  // hand skeleton
+  for (const pts of handPts){
+    g.strokeStyle = 'rgba(120,230,255,.9)'; g.lineWidth = 3;
+    g.shadowColor = '#4fd8ff'; g.shadowBlur = 12;
+    g.beginPath();
+    for (const [a, b] of BONES){ g.moveTo(pts[a].x, pts[a].y); g.lineTo(pts[b].x, pts[b].y); }
+    g.stroke();
+    g.shadowBlur = 0;
+    pts.forEach((p, i) => {
+      const tip = TIPS.includes(i);
+      g.beginPath(); g.arc(p.x, p.y, tip ? 6 : 3.5, 0, 7);
+      g.fillStyle = tip ? '#ffffff' : 'rgba(180,240,255,.95)'; g.fill();
+    });
+  }
+
+  // strings: plucked-string standing waves (first 4 harmonics, shaped by where it was hit)
+  const SEG = 28;
+  for (const s of strings){
+    s.ph += 0.55; s.amp *= 0.955; s.flash = (s.flash || 0) * 0.9;
+    const nx = -(s.b.y - s.a.y)/s.len, ny = (s.b.x - s.a.x)/s.len, h = s.hit || 0.5;
+    const glow = Math.min(1, s.amp / 14);
+    // soft outer glow
+    for (const pass of [0, 1]){
+      g.beginPath();
+      for (let k = 0; k <= SEG; k++){
+        const u = k/SEG;
+        let off = 0;
+        for (let m = 1; m <= 4; m++) off += Math.sin(m*Math.PI*h) / (m*m) * Math.sin(m*Math.PI*u) * Math.cos(m*s.ph);
+        off *= s.amp * 1.6;
+        const x = s.a.x + (s.b.x-s.a.x)*u + nx*off, y = s.a.y + (s.b.y-s.a.y)*u + ny*off;
+        k ? g.lineTo(x, y) : g.moveTo(x, y);
+      }
+      if (pass === 0){
+        g.strokeStyle = `hsla(${s.hue},100%,60%,${0.18 + 0.4*glow})`;
+        g.lineWidth = 10 + 14*glow;
+      } else {
+        g.strokeStyle = `hsl(${s.hue},100%,${70 + 25*s.flash}%)`;
+        g.lineWidth = 2 + Math.min(3, 360 / s.len);
+      }
+      g.stroke();
+    }
+    // pegs
+    for (const p of [s.a, s.b]){
+      g.beginPath(); g.arc(p.x, p.y, 7, 0, 7); g.fillStyle = `hsl(${s.hue},90%,25%)`; g.fill();
+      g.beginPath(); g.arc(p.x, p.y, 4, 0, 7); g.fillStyle = `hsl(${s.hue},100%,80%)`; g.fill();
+    }
+    g.font = '600 13px "IBM Plex Sans KR",sans-serif'; g.fillStyle = 'rgba(255,255,255,.75)'; g.textAlign = 'center';
+    g.fillText(s.name, (s.a.x+s.b.x)/2 + nx*22, (s.a.y+s.b.y)/2 + ny*22 + 4);
+  }
+
+  // ripples, sparks, floating note names
+  g.globalCompositeOperation = 'lighter';
+  for (let i = rings.length-1; i >= 0; i--){
+    const r = rings[i]; r.r += 4; r.life -= 0.035;
+    if (r.life <= 0){ rings.splice(i, 1); continue; }
+    g.beginPath(); g.arc(r.x, r.y, r.r, 0, 7);
+    g.strokeStyle = `hsla(${r.hue},100%,70%,${r.life})`; g.lineWidth = 3*r.life; g.stroke();
+  }
+  for (let i = sparks.length-1; i >= 0; i--){
+    const p = sparks[i]; p.x += p.vx; p.y += p.vy; p.vy += 0.12; p.vx *= 0.98; p.life -= 0.022;
+    if (p.life <= 0){ sparks.splice(i, 1); continue; }
+    g.beginPath(); g.arc(p.x, p.y, p.r*p.life + 0.5, 0, 7);
+    g.fillStyle = `hsla(${p.hue},100%,70%,${p.life})`; g.fill();
+  }
+  g.globalCompositeOperation = 'source-over';
+  for (let i = labels.length-1; i >= 0; i--){
+    const l = labels[i]; l.y -= 1.2; l.life -= 0.02;
+    if (l.life <= 0){ labels.splice(i, 1); continue; }
+    g.font = `400 ${22 + 10*(1-l.life)}px "Black Han Sans",sans-serif`;
+    g.fillStyle = `hsla(${l.hue},100%,85%,${l.life})`; g.textAlign = 'center';
+    g.fillText(l.text, l.x, l.y);
+  }
+  g.textAlign = 'start';
+  if (liveLine){
+    const len = Math.hypot(liveLine.b.x-liveLine.a.x, liveLine.b.y-liveLine.a.y);
+    g.setLineDash([8, 8]); g.strokeStyle = 'rgba(255,255,255,.8)'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(liveLine.a.x, liveLine.a.y); g.lineTo(liveLine.b.x, liveLine.b.y); g.stroke(); g.setLineDash([]);
+    if (len >= 40){ g.font = '600 15px "IBM Plex Sans KR",sans-serif'; g.fillStyle = '#fff'; g.fillText(pitchOf(len).name, liveLine.b.x + 12, liveLine.b.y - 12); }
+  }
+  for (const tp of tips){
+    g.beginPath(); g.arc(tp.p.x, tp.p.y, tp.on ? 12 : 8, 0, 7);
+    g.fillStyle = tp.on ? '#ff4a8a' : 'rgba(255,255,255,.9)'; g.fill();
+  }
+  requestAnimationFrame(draw);
+}
+
+// ---------- controls ----------
+function unlockAudio(){
+  if (!ac){ const A = window.AudioContext || window.webkitAudioContext; if (A) ac = new A(); }
+  if (ac && ac.state === 'suspended') ac.resume();
+}
+$('startBtn').addEventListener('click', async () => {
+  unlockAudio();
+  $('intro').hidden = true;
+  requestAnimationFrame(draw);
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia){
+    say('카메라는 https:// 주소에서만 돼요. 지금은 화면을 손가락으로 그어서 튕길 수 있어요.');
+    demo(); return;
+  }
+  try {
+    await startCam();
+    await loadModel();
+    say('엄지와 검지를 꼬집어서 잡아당겨 보세요');
+    setTimeout(() => say(''), 5000);
+  } catch (e) {
+    console.error(e);
+    say(e && e.name === 'NotAllowedError' ? '카메라가 거부됐어요. 브라우저 설정에서 카메라를 허용해 주세요.' : '손 인식을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.');
+    demo();
+  }
+});
+function demo(){
+  if (strings.length) return;
+  for (let i = 0; i < 6; i++){
+    const x = W*(0.2 + i*0.12), len = H*(0.55 - i*0.07);
+    addString({ x, y: H*0.45 - len/2 }, { x, y: H*0.45 + len/2 });
+  }
+}
+$('me').addEventListener('click', () => {
+  const off = video.classList.toggle('off'); $('me').classList.toggle('on', !off);
+});
+$('undo').addEventListener('click', () => strings.pop());
+$('clear').addEventListener('click', () => { strings.length = 0; });
+$('snap').addEventListener('click', () => {
+  snap = !snap; $('snap').classList.toggle('on', snap);
+  for (const s of strings){ const p = pitchOf(s.len); s.f = p.f; s.name = p.name; }
+});
+$('flip').addEventListener('click', async () => {
+  facing = facing === 'user' ? 'environment' : 'user';
+  try { await startCam(); } catch (e) { say('카메라를 바꿀 수 없어요'); }
+});
+</script>
+</body>
+</html>
